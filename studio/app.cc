@@ -56,6 +56,7 @@
 #include "studio/sim/model_holder.h"
 #include "studio/sim/step_control.h"
 #include "studio/ux/camera_control.h"
+#include "studio/ux/clipboard.h"
 #include "studio/ux/console.h"
 #include "studio/ux/file_dialog.h"
 #include "studio/ux/gui.h"
@@ -65,6 +66,8 @@
 #include "studio/ux/interaction.h"
 #include "studio/ux/picture_gui.h"
 #include "studio/ux/plugin.h"
+#include "studio/ux/status_bar.h"
+#include "studio/ux/touch_gesture.h"
 
 namespace mujoco::studio {
 
@@ -225,6 +228,8 @@ void App::SwitchGraphicsMode(int width, int height, GraphicsMode mode) {
   Window::Config window_config;
   window_config.gfx_mode = mode;
   window_ = std::make_unique<Window>(app_title_, width, height, window_config);
+  // In the browser (MuJoCo Live), text copied in the UI also goes to the browser's clipboard.
+  SyncClipboardWithBrowser();
 
   mjrfContextConfig renderer_config;
   mjrf_defaultContextConfig(&renderer_config);
@@ -270,6 +275,16 @@ void App::LoadModelFromBuffer(std::span<const std::byte> buffer, std::string_vie
                               std::string_view filename) {
   std::unique_lock<std::mutex> lock(physics_mutex_);
   BuildModel(BufferModel{.buffer = buffer, .content_type = content_type, .name = filename});
+}
+
+void App::PasteText(std::string_view text) {
+  SetClipboardTextFromBrowser(std::string(text));
+  // Without a focused text field there is nothing to paste into, and a synthetic Ctrl+V would
+  // only risk triggering a keyboard shortcut.
+  ImGuiIO& io = ImGui::GetIO();
+  if (io.WantTextInput) {
+    QueuePasteShortcut(io);
+  }
 }
 
 void App::LoadKeyframe(std::string_view keyframe) {
@@ -421,8 +436,9 @@ void App::UpdatePhysics() {
     }
   });
 
-  bool stepped = plugin_stepped;
-  if (!plugin_stepped) {
+  if (plugin_stepped) {
+    RecordHistoryFrame(sim_history_, timeline_, model(), data());
+  } else {
     if (step_control_.GetPauseState() != PauseState::kNormalPaused) {
       mju_zero(data()->xfrc_applied, 6 * model()->nbody);
       mjv_applyPerturbPose(model(), data(), &perturb_, 0);
@@ -432,23 +448,11 @@ void App::UpdatePhysics() {
     }
 
     StepControl::Status status = step_control_.Advance(model(), data());
-    if (status == StepControl::Status::kPaused) {
-      profiler_.Update(model(), data());
-    } else if (status == StepControl::Status::kOk) {
-      stepped = true;
-    } else if (status == StepControl::Status::kAutoReset) {
+    if (status == StepControl::Status::kAutoReset) {
       ResetPhysics();
     } else if (status == StepControl::Status::kDiverged) {
       // The engine reported the divergence with mju_warning, which adds it to
       // the Console.
-      stepped = true;
-    }
-  }
-
-  if (stepped) {
-    profiler_.Update(model(), data());
-    if (plugin_stepped) {
-      RecordHistoryFrame(sim_history_, timeline_, model(), data());
     }
   }
 
@@ -535,6 +539,10 @@ bool App::Update() {
     UpdatePhysics();
   }
 #endif
+
+  if (has_model() && has_data()) {
+    profiler_.Update(model(), data());
+  }
 
   return status == Window::Status::kRunning && !tmp_.should_exit;
 }
@@ -877,11 +885,36 @@ void App::HandleWindowEvents() {
 
 void App::HandleMouseEvents() {
   auto& io = ImGui::GetIO();
-  if (io.WantCaptureMouse) {
-    return;
+  const TouchGestureState& touch = window_->GetTouchGesture();
+  if (touch.active) {
+    if (touch.just_started) {
+      const ImVec2 origin(touch.origin_x, touch.origin_y);
+      tmp_.pinch_mouse_focus = !io.WantCaptureMouse && !HitTestImGuiWindows(origin);
+    }
+  } else {
+    tmp_.pinch_mouse_focus = false;
   }
 
   if (!has_model() || !has_data()) {
+    return;
+  }
+
+  if (touch.active) {
+    perturb_.active = 0;
+    if (tmp_.pinch_mouse_focus && io.DisplaySize.x > 0 && io.DisplaySize.y > 0) {
+      CameraInput camera_input{};
+      camera_input.mouse_focus = true;
+      camera_input.aspect_ratio = window_->GetDrawableAspectRatio();
+      camera_input.pinch_zoom = touch.pinch_log_scale;
+      camera_input.pan_dx = touch.pan_dx_px / io.DisplaySize.x;
+      camera_input.pan_dy = touch.pan_dy_px / io.DisplaySize.y;
+      camera_input.twist_angle = touch.twist_angle;
+      MoveCameraWithMouse(model(), &camera_, tmp_.camera_idx == kFreeCameraIdx, camera_input);
+    }
+    return;
+  }
+
+  if (io.WantCaptureMouse) {
     return;
   }
 
@@ -927,14 +960,19 @@ void App::HandleMouseEvents() {
     }
   }
 
-  // Camera drags and wheel (Ctrl drags are left to the perturbation above).
+  // Camera drags and wheel (Ctrl drags are left to the perturbation above;
+  // multi-touch gestures are handled before mouse capture above).
   MoveCameraWithMouse(model(), &camera_, tmp_.camera_idx == kFreeCameraIdx, ReadImGuiCameraInput());
+
+  const bool is_touch = io.MouseSource == ImGuiMouseSource_TouchScreen;
+  const float pick_tol =
+      (is_touch && io.DisplaySize.y > 0.0f) ? (kTouchPickTolerancePx / io.DisplaySize.y) : 0.0f;
 
   // Left double click.
   if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
     const mjrCamera view_camera = ViewCamera(model(), data(), &camera_, aspect_ratio);
     PickResult picked =
-        Pick(model(), data(), view_camera, mouse_x, mouse_y, aspect_ratio, &vis_options_);
+        Pick(model(), data(), view_camera, mouse_x, mouse_y, aspect_ratio, &vis_options_, pick_tol);
     if (picked.body >= 0) {
       perturb_.select = picked.body;
       perturb_.flexselect = picked.flex;
@@ -966,7 +1004,7 @@ void App::HandleMouseEvents() {
   if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Right)) {
     const mjrCamera view_camera = ViewCamera(model(), data(), &camera_, aspect_ratio);
     PickResult picked =
-        Pick(model(), data(), view_camera, mouse_x, mouse_y, aspect_ratio, &vis_options_);
+        Pick(model(), data(), view_camera, mouse_x, mouse_y, aspect_ratio, &vis_options_, pick_tol);
     mju_copy3(camera_.lookat, picked.point);
     if (picked.body > 0 && io.KeyCtrl) {
       // Switch camera to tracking mode and track the selected body.
@@ -1290,14 +1328,7 @@ void App::BuildGui() {
   }
 
   if (tmp_.status_bar) {
-    ScopedStyle style;
-    style.Var(ImGuiStyleVar_CellPadding, ImVec2(0, 0));
-    style.Var(ImGuiStyleVar_FramePadding, ImVec2(0, 0));
-    style.Var(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-    if (ImGui::Begin("StatusBar")) {
-      StatusBarGui();
-    }
-    ImGui::End();
+    StatusBarGui();
   }
 
   if (tmp_.options_panel) {
@@ -1498,7 +1529,12 @@ void App::BuildGui() {
     }
     if (tmp_.filament_editor) {
       if (ImGui::Begin("Filament", &tmp_.filament_editor)) {
-        DrawSceneEditor(scene);
+        ImGuiContext* imgui_ctx = ImGui::GetCurrentContext();
+        ImGuiMemAllocFunc alloc_fn = nullptr;
+        ImGuiMemFreeFunc free_fn = nullptr;
+        void* user_data = nullptr;
+        ImGui::GetAllocatorFunctions(&alloc_fn, &free_fn, &user_data);
+        DrawSceneEditor(scene, imgui_ctx, alloc_fn, free_fn, user_data);
       }
       ImGui::End();
     }
@@ -1554,15 +1590,14 @@ void App::ModelOptionsGui() {
       .update_threadpool = &tmp_.update_threadpool,
       .reset = [this] { ResetPhysics(); },
       .reload = [this] { RequestModelReload(); },
-      .align =
-          [this] {
-            const int cam_id = model()->vis.global.cameraid;
-            if (cam_id >= 0 && cam_id < model()->ncam) {
-              tmp_.camera_idx = SetCamera(model(), &camera_, cam_id);
-            } else {
-              mjv_defaultFreeCamera(model(), &camera_);
-            }
-          },
+      .align = [this] {
+        const int cam_id = model()->vis.global.cameraid;
+        if (cam_id >= 0 && cam_id < model()->ncam) {
+          tmp_.camera_idx = SetCamera(model(), &camera_, cam_id);
+        } else {
+          mjv_defaultFreeCamera(model(), &camera_);
+        }
+      },
       .save_keyframe = [this] { mj_setKeyframe(model(), data(), tmp_.key_idx); },
   };
   SimulationGui(sim_ctx);
@@ -2122,24 +2157,15 @@ void App::ToolBarGui() {
 }
 
 void App::StatusBarGui() {
-  if (ImGui::BeginTable("##StatusBarTable", 2)) {
-    ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthStretch);
-    ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed);
-    ImGui::TableNextColumn();
-
-    if (!has_model()) {
-      ImGui::Text("No model loaded");
-    } else if (step_control_.GetPauseState() == PauseState::kNormalPaused) {
-      ImGui::Text("Paused");
-    } else {
-      ImGui::Text("Running");
-    }
-
-    ImGui::TableNextColumn();
-    Console::Get().StatusGui(&tmp_.console);
-
-    ImGui::EndTable();
+  const char* status_text = nullptr;
+  if (!has_model()) {
+    status_text = "No model loaded";
+  } else if (step_control_.GetPauseState() == PauseState::kNormalPaused) {
+    status_text = "Paused";
+  } else {
+    status_text = "Running";
   }
+  mujoco::studio::StatusBarGui(status_text, &tmp_.console);
 }
 
 void App::MainMenuGui() {
@@ -2408,8 +2434,7 @@ void App::FileDialogGui() {
     }
 
     if (res.status != DialogResult::kError) {
-      strncpy(tmp_.filename, res.path.c_str(), res.path.size());
-      tmp_.filename[res.path.size()] = 0;
+      tmp_.filename = res.path;
     }
     if (res.status != DialogResult::kPending) {
       tmp_.file_dialog = UiTempState::FileDialog_None;
@@ -2420,9 +2445,7 @@ void App::FileDialogGui() {
   }
 
   if (!ImGui::IsPopupOpen("FileDialog") && tmp_.file_dialog != UiTempState::FileDialog_None) {
-    const std::string& src = tmp_.last_path[tmp_.file_dialog];
-    strncpy(tmp_.filename, src.c_str(), src.size());
-    tmp_.filename[src.size()] = 0;
+    tmp_.filename = tmp_.last_path[tmp_.file_dialog];
     ImGui::OpenPopup("FileDialog");
     window_->DisableWindowResizing();
   }

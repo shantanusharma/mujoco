@@ -49,7 +49,6 @@ typedef struct mjContact_ {        // result of collision detection functions
 
   // internal storage used by solver
   mjtNum  mu;                      // friction of regularized cone, set by mj_makeConstraint
-  mjtNum  H[36];                   // cone Hessian, set by mj_constraintUpdate
 
   // contact descriptors set by mj_collideXXX
   int     dim;                     // contact space dimensionality: 1, 3, 4 or 6
@@ -128,6 +127,7 @@ typedef struct mjData_ {
   int     efm_active;        // effective metric M+K: 0 off, 1 on, 2 on with general flex CSR
   int     nefmK;             // number of non-zeros in effective-stiffness CSR
   int     nefmcon;           // packed length of the contact rank-1 rows
+  int     nefmconK;          // size of efm_conK (packed aggregated contact CSR)
   int     nefmT;             // number of tendons with terms in the metric
   int     nefmA;             // number of actuators with terms in the metric
   int     nefmdof;           // number of covered vertex triples in the effective metric
@@ -236,7 +236,7 @@ typedef struct mjData_ {
   mjtNum*  bvh_aabb_dyn;       // global bounding box (center, size)             (nbvhdynamic x 6)
 
   // AL contact state carried across steps (flag ipc, not in mjtState)
-  mjtNum*  flexvert_lambda;    // flex contact multiplier                        (nflexvert x 1)
+  mjtNum*  flexvert_lambda;    // weighted sum of flex contact multipliers       (nflexvert x 1)
   int*     flexvert_conage;    // flex contact age: <0 loaded, >0 steps since    (nflexvert x 1)
 
   // computed by mj_fwdPosition/mj_tendon
@@ -423,6 +423,7 @@ typedef struct mjData_ {
   int*    efm_dofid;         // block k -> dof address of its vertex triple      (nefmdof x 1)
   int*    efm_con_ind;       // contact rows, packed [nnz, conid, colind...]     (nefmcon x 1)
   mjtNum* efm_con_val;       // contact rows, packed [scale, force, val...]      (nefmcon x 1)
+  mjtNum* efm_conK;          // packed aggregated contact lower-triangle CSR     (nefmconK x 1)
   mjtNum* efm_L;             // packed Cholesky factor of M+K or island lists    (nefmL x 1)
 
   //-------------------- arena-allocated: POSITION, VELOCITY, CONTROL/ACCELERATION dependent
@@ -503,6 +504,10 @@ typedef struct mjOption_ {        // physics options
   // sdf collision settings
   int sdf_initpoints;             // number of starting points for gradient descent
   int sdf_iterations;             // max number of iterations for gradient descent
+
+  // contact mixing settings
+  int fricmix;                    // friction mixing rule for contact pairs (mjtFricMix)
+  int solmix;                     // solver parameter mixing rule for contact pairs (mjtSolMix)
 } mjOption;
 typedef struct mjVisual_ {        // visualization options
   struct {                        // global parameters
@@ -839,7 +844,6 @@ typedef struct mjModel_ {
   int*      geom_plugin;          // plugin instance id; -1: not in use       (ngeom x 1)
   mjtByte*  geom_sameframe;       // same frame as body (mjtSameframe)        (ngeom x 1)
   mjtBool*  geom_castshadow;      // does geom cast shadows                   (ngeom x 1)
-  mjtNum*   geom_solmix;          // mixing coef for solref/imp in geom pair  (ngeom x 1)
   mjtNum*   geom_solref;          // constraint solver reference: contact     (ngeom x mjNREF)
   mjtNum*   geom_solimp;          // constraint solver impedance: contact     (ngeom x mjNIMP)
   mjtNum*   geom_size;            // geom-specific size parameters            (ngeom x 3)
@@ -885,6 +889,7 @@ typedef struct mjModel_ {
   int*      cam_output;           // output types (mjtCamOut bit flags)       (ncam x 1)
   float*    cam_sensorsize;       // sensor size: length [width, height]      (ncam x 2)
   float*    cam_intrinsic;        // [focal length; principal point]          (ncam x 4)
+  float*    cam_distortion;       // lens distortion coefficients             (ncam x mjNDISTCOEF)
   mjtNum*   cam_user;             // user data                                (ncam x nuser_cam)
 
   // lights
@@ -916,7 +921,6 @@ typedef struct mjModel_ {
   int*      flex_conaffinity;     // flex contact affinity                    (nflex x 1)
   int*      flex_condim;          // contact dimensionality (1, 3, 4, 6)      (nflex x 1)
   int*      flex_priority;        // flex contact priority                    (nflex x 1)
-  mjtNum*   flex_solmix;          // mix coef for solref/imp in contact pair  (nflex x 1)
   mjtNum*   flex_solref;          // constraint solver reference: contact     (nflex x mjNREF)
   mjtNum*   flex_solimp;          // constraint solver impedance: contact     (nflex x mjNIMP)
   mjtNum*   flex_friction;        // friction for (slide, spin, roll)         (nflex x 3)
@@ -967,6 +971,8 @@ typedef struct mjModel_ {
   mjtNum*   flex_node0;           // Cartesian node positions in qpos0        (nflexnode x 3)
   mjtNum*   flexedge_length0;     // edge lengths in qpos0                    (nflexedge x 1)
   mjtNum*   flexedge_invweight0;  // edge inv. weight in qpos0                (nflexedge x 1)
+  mjtNum*   flexvert_weight0;     // vertex contact quadrature weights        (nflexvert x 1)
+  mjtNum*   flexelem_weight0;     // element contact quadrature weights       (nflexelem x 1)
   mjtNum*   flex_radius;          // radius around primitive element          (nflex x 1)
   mjtNum*   flex_size;            // vertex bounding box half sizes in qpos0  (nflex x 3)
   mjtNum*   flex_stiffness;       // finite element stiffness matrix          (nflexstiffness x 1)
@@ -1150,7 +1156,7 @@ typedef struct mjModel_ {
   // list of all wrap objects in tendon paths
   int*      wrap_type;            // wrap object type (mjtWrap)               (nwrap x 1)
   int*      wrap_objid;           // object id: geom, site, joint             (nwrap x 1)
-  mjtNum*   wrap_prm;             // divisor, joint coef, or site id          (nwrap x 1)
+  mjtNum*   wrap_prm;             // divisor, coef, site id, winding          (nwrap x 1)
 
   // actuators
   int*      actuator_trntype;     // transmission type (mjtTrn)               (nactuator x 1)
@@ -1811,6 +1817,7 @@ typedef struct mjrfLightParams_ {
   float softness;                 // spot light edge softness, fraction of cone angle in [0, 1]
   int shadow_map_size;            // size of shadow map texture, 0 to use default size
   float bulb_radius;              // bulb radius, used for soft shadows
+  float image_diffuse_scale;      // image light diffuse factor, default to 1.0
 } mjrfLightParams;
 typedef struct mjrfMaterial_ {
   float color[4];                 // object color; defaults to white
@@ -2153,7 +2160,6 @@ typedef struct mjsGeom_ {          // geom specification
   int condim;                      // contact dimensionality
   int priority;                    // contact priority
   double friction[3];              // one-sided friction coefficients: slide, roll, spin
-  double solmix;                   // solver mixing for contact pairs
   mjtNum solref[mjNREF];           // solver reference
   mjtNum solimp[mjNIMP];           // solver impedance
   double margin;                   // margin for contact detection
@@ -2228,6 +2234,9 @@ typedef struct mjsCamera_ {        // camera specification
   float principal_length[2];       // principal point (length)
   float principal_pixel[2];        // principal point (pixel)
 
+  // lens distortion
+  float distortion[mjNDISTCOEF];   // lens distortion coefficients
+
   // other
   mjDoubleVec* userdata;           // user data
   mjString* info;                  // message appended to compiler errors
@@ -2269,7 +2278,6 @@ typedef struct mjsFlex_ {          // flex specification
   int condim;                      // contact dimensionality
   int priority;                    // contact priority
   double friction[3];              // one-sided friction coefficients: slide, roll, spin
-  double solmix;                   // solver mixing for contact pairs
   mjtNum solref[mjNREF];           // solver reference
   mjtNum solimp[mjNIMP];           // solver impedance
   double margin;                   // margin for contact detection
@@ -2492,6 +2500,7 @@ typedef struct mjsTendon_ {        // tendon specification
 typedef struct mjsWrap_ {          // wrapping object specification
   mjsElement* element;             // element type
   mjtWrap type;                    // wrap type
+  double turns;                    // turns wound on a cylinder in qpos0; nan: ordinary wrap
   mjString* info;                  // message appended to errors
 } mjsWrap;
 typedef struct mjsActuator_ {      // actuator specification
@@ -2691,7 +2700,8 @@ typedef enum mjtGeom {            // type of geometric shape
 } mjtGeom;
 typedef enum mjtProjection {      // type of camera projection
   mjPROJ_PERSPECTIVE  = 0,        // perspective
-  mjPROJ_ORTHOGRAPHIC             // orthographic
+  mjPROJ_ORTHOGRAPHIC,            // orthographic
+  mjPROJ_FISHEYE                  // fisheye (Kannala-Brandt)
 } mjtProjection;
 typedef enum mjtCamLight {        // tracking mode for camera and light
   mjCAMLIGHT_FIXED    = 0,        // pos and rot fixed in body
@@ -2770,7 +2780,8 @@ typedef enum mjtWrap {            // type of tendon wrap object
   mjWRAP_PULLEY,                  // pulley used to split tendon
   mjWRAP_SITE,                    // pass through site
   mjWRAP_SPHERE,                  // wrap around sphere
-  mjWRAP_CYLINDER                 // wrap around (infinite) cylinder
+  mjWRAP_CYLINDER,                // wrap around (infinite) cylinder
+  mjWRAP_SPOOL                    // wind around cylinder on a hinge, any number of turns
 } mjtWrap;
 typedef enum mjtTrn {             // type of actuator transmission
   mjTRN_JOINT         = 0,        // force on joint
@@ -3003,6 +3014,15 @@ typedef enum mjtFlexSelf {        // mode for flex selfcollide
   mjFLEXSELF_SAP,                 // use SAP in midphase
   mjFLEXSELF_AUTO                 // choose between BVH and SAP automatically
 } mjtFlexSelf;
+typedef enum mjtFricMix {         // friction mixing rule for contact pairs
+  mjFRICMIX_MAX       = 0,        // maximum: max(f1, f2)
+  mjFRICMIX_GEOMETRIC,            // geometric mean: sqrt(f1 * f2)
+  mjFRICMIX_MIN                   // minimum: min(f1, f2)
+} mjtFricMix;
+typedef enum mjtSolMix {          // solver parameter mixing rule for contact pairs
+  mjSOLMIX_AVERAGE    = 0,        // arithmetic average (legacy default)
+  mjSOLMIX_SERIES                 // viscoelastic series compliance (soft dominates)
+} mjtSolMix;
 typedef enum mjtSDFType {         // signed distance function (SDF) type
   mjSDFTYPE_SINGLE    = 0,        // single SDF
   mjSDFTYPE_INTERSECTION,         // max(A, B)
@@ -3521,8 +3541,10 @@ typedef struct mjvGLCamera_ {     // OpenGL camera
   float    frustum_near;          // near
   float    frustum_far;           // far
 
-  // orthographic / perspective
-  int      orthographic;          // 0: perspective; 1: orthographic
+  // projection and lens distortion; the frustum bounds distorted normalized image coordinates
+  int      orthographic;          // 0: perspective/fisheye; 1: orthographic
+  int      projection;            // camera projection (mjtProjection)
+  float    distortion[mjNDISTCOEF];  // lens distortion coefficients
 } mjvGLCamera;
 typedef struct mjvGeom_ {         // abstract geom
   // type info
@@ -3591,6 +3613,7 @@ typedef struct mjvOption_ {          // abstract visualization options
   mjtByte  flags[mjNVISFLAG];        // visualization flags (indexed by mjtVisFlag)
   int      bvh_depth;                // depth of the bounding volume hierarchy to be visualized
   int      flex_layer;               // element layer to be visualized for 3D flex
+  float    offset[3];                // offset added to rendered positions
 } mjvOption;
 typedef struct mjvScene_ {        // abstract scene passed to OpenGL renderer
   // abstract geoms
@@ -3881,7 +3904,7 @@ void mjrf_modelRenderOpts(mjrfRenderOpts* opts, const mjModel* model);
 void mjrf_defaultRenderRequest(mjrfRenderRequest* request);
 void mjrf_defaultReadRequest(mjrfReadRequest* request);
 mjrfFrameHandle mjrf_render(mjrfContext* ctx, const mjrfRenderRequest* req, int nreq,
-                      const mjrfReadRequest* read_req, int nread_req);
+                            const mjrfReadRequest* read_req, int nread_req);
 void mjrf_waitForFrame(mjrfContext* ctx, mjrfFrameHandle frame);
 void mjrf_flush(mjrfContext* ctx);
 void mjrf_setClearColor(mjrfContext* ctx, const float color[3]);
@@ -3928,18 +3951,19 @@ void mjrf_defaultMaterial(mjrfMaterial* material);
 void mjrf_defaultRenderableParams(mjrfRenderableParams* params);
 mjrfRenderable* mjrf_createRenderable(mjrfContext* ctx, const mjrfRenderableParams* params);
 void mjrf_destroyRenderable(mjrfRenderable* renderable);
-void mjrf_setRenderableMesh(mjrfRenderable* renderable, const mjrfMesh* mesh, int elem_offset,
-                      int elem_count);
-void mjrf_setRenderableGeomMesh(mjrfRenderable* renderable, int type, int nstack, int nslice,
-                          int nquad);
+void mjrf_setRenderableMesh(mjrfRenderable* renderable, const mjrfMesh* mesh,
+                            int elem_offset, int elem_count);
+void mjrf_setRenderableGeomMesh(mjrfRenderable* renderable, int type, int nstack,
+                                int nslice, int nquad);
 void mjrf_setRenderableMaterial(mjrfRenderable* renderable, const mjrfMaterial* material);
 void mjrf_getRenderableMaterial(mjrfRenderable* renderable, mjrfMaterial* material);
 void mjrf_setRenderablePose(mjrfRenderable* renderable, const float position[3],
-                      const float rotation[9]);
+                            const float rotation[9]);
 void mjrf_setRenderableSize(mjrfRenderable* renderable, const float size[3]);
 void mjrf_setRenderableCastShadow(mjrfRenderable* renderable, mjtBool enabled);
 void mjrf_defaultRenderTargetConfig(mjrfRenderTargetConfig* config);
-mjrfRenderTarget* mjrf_createRenderTarget(mjrfContext* ctx, const mjrfRenderTargetConfig* config);
+mjrfRenderTarget* mjrf_createRenderTarget(mjrfContext* ctx,
+                                          const mjrfRenderTargetConfig* config);
 void mjrf_destroyRenderTarget(mjrfRenderTarget* render_target);
 void mjrf_resizeRenderTarget(mjrfRenderTarget* render_target, int width, int height);
 void mj_defaultVFS(mjVFS* vfs);
@@ -4071,8 +4095,7 @@ void mj_makeConstraint(const mjModel* m, mjData* d);
 void mj_island(const mjModel* m, mjData* d);
 void mj_projectConstraint(const mjModel* m, mjData* d);
 void mj_referenceConstraint(const mjModel* m, mjData* d);
-void mj_constraintUpdate(const mjModel* m, mjData* d, const mjtNum* jar,
-                         mjtNum cost[1], int flg_coneHessian);
+void mj_constraintUpdate(const mjModel* m, mjData* d, const mjtNum* jar, mjtNum cost[1]);
 int mj_stateSize(const mjModel* m, int sig);
 void mj_getState(const mjModel* m, const mjData* d, mjtNum* state, int sig);
 void mj_extractState(const mjModel* m, const mjtNum* src, int srcsig,

@@ -1692,6 +1692,84 @@ TEST_F(MjCMeshTest, MissingTexCoord) {
   EXPECT_THAT(error.data(), HasSubstr("texcoord must be 2*nv"));
 }
 
+TEST_F(MjCMeshTest, XmlFaceTexCoord) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <asset>
+      <mesh name="mesh"
+            vertex="0 0 0  1 0 0  0 1 0  0 0 1"
+            face="0 2 1  0 1 3  2 0 3  1 2 3"
+            texcoord="0 0  0.1 0.1  0.2 0.2  0.3 0.3  0.4 0.4  0.5 0.5"
+            facetexcoord="5 4 3  2 1 0  0 1 2  3 4 5"/>
+    </asset>
+  </mujoco>
+  )";
+  std::array<char, 1024> error;
+  MjModelPtr model = LoadModelFromString(xml, error.data(), error.size());
+  ASSERT_THAT(model.get(), NotNull()) << error.data();
+  EXPECT_EQ(model->mesh_texcoordnum[0], 6);
+  EXPECT_THAT(AsVector(model->mesh_facetexcoord, 12),
+              ElementsAre(5, 4, 3, 2, 1, 0, 0, 1, 2, 3, 4, 5));
+}
+
+TEST_F(MjCMeshTest, XmlFaceTexCoordValidation) {
+  std::array<char, 1024> error;
+
+  // wrong size
+  {
+    static constexpr char xml[] = R"(
+    <mujoco>
+      <asset>
+        <mesh name="mesh"
+              vertex="0 0 0  1 0 0  0 1 0  0 0 1"
+              face="0 2 1  0 1 3  2 0 3  1 2 3"
+              texcoord="0 0  1 0  0 1"
+              facetexcoord="0 1 2"/>
+      </asset>
+    </mujoco>
+    )";
+    MjModelPtr model = LoadModelFromString(xml, error.data(), error.size());
+    EXPECT_THAT(model.get(), IsNull());
+    EXPECT_THAT(error.data(), HasSubstr("face texcoord data"));
+  }
+
+  // out-of-range index
+  {
+    static constexpr char xml[] = R"(
+    <mujoco>
+      <asset>
+        <mesh name="mesh"
+              vertex="0 0 0  1 0 0  0 1 0  0 0 1"
+              face="0 2 1  0 1 3  2 0 3  1 2 3"
+              texcoord="0 0  1 0  0 1"
+              facetexcoord="0 1 3  0 1 2  0 1 2  0 1 2"/>
+      </asset>
+    </mujoco>
+    )";
+    MjModelPtr model = LoadModelFromString(xml, error.data(), error.size());
+    EXPECT_THAT(model.get(), IsNull());
+    EXPECT_THAT(error.data(), HasSubstr("texcoord index 3 does not exist"));
+  }
+
+  // facetexcoord without texcoord
+  {
+    static constexpr char xml[] = R"(
+    <mujoco>
+      <asset>
+        <mesh name="mesh"
+              vertex="0 0 0  1 0 0  0 1 0  0 0 1"
+              face="0 2 1  0 1 3  2 0 3  1 2 3"
+              facetexcoord="0 1 2  0 1 2  0 1 2  0 1 2"/>
+      </asset>
+    </mujoco>
+    )";
+    MjModelPtr model = LoadModelFromString(xml, error.data(), error.size());
+    EXPECT_THAT(model.get(), IsNull());
+    EXPECT_THAT(error.data(),
+                HasSubstr("facetexcoord specified without texcoord"));
+  }
+}
+
 TEST_F(MjCMeshTest, ObjIncompleteFaceTexCoord) {
   static constexpr char xml[] = R"(
   <mujoco>
@@ -2672,6 +2750,33 @@ TEST_F(MjCMeshTest, MakeBuiltinShellInertia) {
   ASSERT_THAT(box, NotNull());
   EXPECT_EQ(box->inertia, mjMESH_INERTIA_LEGACY);
   mj_deleteSpec(spec);
+}
+
+TEST_F(MjCMeshTest, InvalidMaxhullvertInSpec) {
+  // the XML parser rejects these values, the compiler must as well (not crash
+  // in qhull)
+  for (int maxhullvert : {0, 1, 2, 3, -2}) {
+    mjSpec* spec = mj_makeSpec();
+    mjsMesh* mesh = mjs_addMesh(spec, nullptr);
+    mjs_setName(mesh->element, "tetra");
+    const float vert[] = {0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 1};
+    mjs_setFloat(mesh->uservert, vert, 15);
+    mesh->maxhullvert = maxhullvert;
+    mjsGeom* geom = mjs_addGeom(mjs_findBody(spec, "world"), nullptr);
+    geom->type = mjGEOM_MESH;
+    mjs_setString(geom->meshname, "tetra");
+
+    EXPECT_THAT(mj_compile(spec, nullptr), IsNull()) << maxhullvert;
+    EXPECT_THAT(mjs_getError(spec),
+                HasSubstr("maxhullvert must be larger than 3"))
+        << maxhullvert;
+
+    // smallest valid value
+    mesh->maxhullvert = 4;
+    MjModelPtr model(mj_compile(spec, nullptr));
+    EXPECT_THAT(model.get(), NotNull()) << mjs_getError(spec);
+    mj_deleteSpec(spec);
+  }
 }
 
 TEST_F(MjCMeshTest, BuiltinProceduralXML) {

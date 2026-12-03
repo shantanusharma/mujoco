@@ -16,6 +16,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -33,8 +34,10 @@
 #include <mujoco/studio/ux/gui_helpers.h>
 #include <mujoco/studio/ux/interaction.h>
 #include <mujoco/studio/ux/picture_gui.h>
+#include <mujoco/studio/ux/status_bar.h>
 #include "specs_wrapper.h"
 #include "structs.h"
+#include "studio/batch_view_py.h"
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
@@ -660,15 +663,14 @@ void InitUx(py::module_& m) {
       "Renders the Studio Console table.");
 
   m.def(
-      "console_status_gui",
-      [](bool show_console) {
+      "status_bar_gui",
+      [](const std::string& status_text, bool show_console) {
         py::gil_scoped_release no_gil;
-        mujoco::studio::Console::Get().StatusGui(&show_console);
+        mujoco::studio::StatusBarGui(status_text.c_str(), &show_console);
         return show_console;
       },
-      py::arg("show_console"),
-      "Renders the Studio Console status bar summary. Returns updated "
-      "show_console state.");
+      py::arg("status_text"), py::arg("show_console"),
+      "Renders Studio's status bar. Returns updated show_console state.");
 
   m.attr("FREE_CAMERA_IDX") = mujoco::studio::kFreeCameraIdx;
   m.attr("TUMBLE_CAMERA_IDX") = mujoco::studio::kTumbleCameraIdx;
@@ -700,6 +702,15 @@ void InitUx(py::module_& m) {
       "Moves the given camera.");
 
   m.attr("MIN_FLY_SPEED") = mujoco::studio::kMinFlySpeed;
+  m.attr("TOUCH_PICK_TOLERANCE_PX") = mujoco::studio::kTouchPickTolerancePx;
+  m.def(
+      "is_touch_screen",
+      []() {
+        return ImGui::GetCurrentContext() != nullptr &&
+               ImGui::GetIO().MouseSource == ImGuiMouseSource_TouchScreen;
+      },
+      "Returns True when Dear ImGui's current mouse input source is a direct "
+      "touchscreen.");
 
   m.def(
       "view_camera",
@@ -798,13 +809,15 @@ void InitUx(py::module_& m) {
       [](const mujoco::python::MjModelWrapper& model,
          const mujoco::python::MjDataWrapper& data,
          const mujoco::python::MjvGLCameraWrapper& cam, float x, float y,
-         float aspect_ratio, const mujoco::python::MjvOptionWrapper& opt) {
+         float aspect_ratio, const mujoco::python::MjvOptionWrapper& opt,
+         float tolerance) {
         py::gil_scoped_release no_gil;
         return mujoco::studio::Pick(model.get(), data.get(), *cam.get(), x, y,
-                                    aspect_ratio, opt.get());
+                                    aspect_ratio, opt.get(), tolerance);
       },
       py::arg("model"), py::arg("data"), py::arg("cam"), py::arg("x"),
       py::arg("y"), py::arg("aspect_ratio"), py::arg("opt"),
+      py::arg("tolerance") = 0.0f,
       "Picks object under cursor using an explicit GL camera.");
 
   m.def(
@@ -812,14 +825,50 @@ void InitUx(py::module_& m) {
       [](const mujoco::python::MjModelWrapper& model,
          const mujoco::python::MjDataWrapper& data,
          const mujoco::python::MjvCameraWrapper& cam, float x, float y,
-         float aspect_ratio, const mujoco::python::MjvOptionWrapper& opt) {
+         float aspect_ratio, const mujoco::python::MjvOptionWrapper& opt,
+         float tolerance) {
         py::gil_scoped_release no_gil;
         return mujoco::studio::Pick(model.get(), data.get(), cam.get(), x, y,
-                                    aspect_ratio, opt.get());
+                                    aspect_ratio, opt.get(), tolerance);
       },
       py::arg("model"), py::arg("data"), py::arg("cam"), py::arg("x"),
       py::arg("y"), py::arg("aspect_ratio"), py::arg("opt"),
-      "Picks object under cursor.");
+      py::arg("tolerance") = 0.0f, "Picks object under cursor.");
+
+  m.def(
+      "PickBatch",
+      [](mujoco::python::MjModelWrapper& model,
+         const mujoco::python::MjDataWrapper& data,
+         const mujoco::python::MjvCameraWrapper& cam, float x, float y,
+         float aspect_ratio, const mujoco::python::MjvOptionWrapper& opt,
+         py::handle batch) {
+        std::unique_ptr<mujoco::studio::PyBatchView> view =
+            mujoco::studio::ReadBatchView(batch, model.get());
+        int sim = -1;
+        mujoco::studio::PickResult picked;
+        if (view == nullptr) {
+          py::gil_scoped_release no_gil;
+          picked = mujoco::studio::Pick(
+              model.get(), data.get(),
+              mujoco::studio::ViewCamera(model.get(), data.get(), cam.get(),
+                                         aspect_ratio),
+              x, y, aspect_ratio, opt.get());
+        } else {
+          py::gil_scoped_release no_gil;
+          sim = view->batch.active_sim;
+          std::unique_ptr<mjData, void (*)(mjData*)> scratch_data(
+              mj_makeData(model.get()), mj_deleteData);
+          picked = mujoco::studio::PickBatch(
+              model.get(), data.get(), scratch_data.get(), view->batch,
+              cam.get(), x, y, aspect_ratio, opt.get(), &sim);
+        }
+        return py::make_tuple(picked, sim);
+      },
+      py::arg("model"), py::arg("data"), py::arg("cam"), py::arg("x"),
+      py::arg("y"), py::arg("aspect_ratio"), py::arg("opt"), py::arg("batch"),
+      "Picks the object under the cursor across the simulations of a batch "
+      "(a batch.BatchView, or None for the active simulation only); returns "
+      "the pick result and the index of the simulation it is in.");
 
   m.def(
       "camera_to_string",

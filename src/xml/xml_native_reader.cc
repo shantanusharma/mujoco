@@ -178,7 +178,14 @@ static void UpdateString(string& psuffix, int count, int i) {
 #include "xml/generated/mjcf_read_table.inc"
 
 
-mjXReader::mjXReader() : schema(MJCF, nMJCF, MJCF_constraints, nMJCF_constraints) {
+const mjXSchema& mjXReader::Schema() {
+  static const mjXSchema* const kSchema =
+      new mjXSchema(MJCF, nMJCF, MJCF_constraints, nMJCF_constraints);
+  return *kSchema;
+}
+
+
+mjXReader::mjXReader() {
   readingdefaults = false;
 }
 
@@ -186,9 +193,9 @@ mjXReader::mjXReader() : schema(MJCF, nMJCF, MJCF_constraints, nMJCF_constraints
 // print schema
 void mjXReader::PrintSchema(std::stringstream& str, bool html, bool pad) {
   if (html) {
-    schema.PrintHTML(str, 0, pad);
+    Schema().PrintHTML(str, 0, pad);
   } else {
-    schema.Print(str, 0);
+    Schema().Print(str, 0);
   }
 }
 
@@ -197,14 +204,15 @@ void mjXReader::PrintSchema(std::stringstream& str, bool html, bool pad) {
 //  mjCModel is allocated here; caller is responsible for deallocation
 void mjXReader::Parse(XMLElement* root, const mjVFS* vfs) {
   // check schema
+  const mjXSchema& schema = Schema();
   if (!schema.GetError().empty()) {
     throw mjXError(0, "XML Schema Construction Error: %s", schema.GetError().c_str());
   }
 
   // validate
-  XMLElement* bad = 0;
-  if ((bad = schema.Check(root, 0))) {
-    throw mjXError(bad, "Schema violation: %s", schema.GetError().c_str());
+  string schema_error;
+  if (XMLElement* bad = schema.Check(root, 0, schema_error)) {
+    throw mjXError(bad, "Schema violation: %s", schema_error.c_str());
   }
 
   // get model name
@@ -1410,7 +1418,7 @@ void mjXReader::OneFlexcomp(XMLElement* elem, mjsBody* body, mjsFrame* frame, co
   ReadAttr(elem, "scale", 3, fcomp.scale, text);
   ReadAttr(elem, "mass", 1, &fcomp.mass, text);
   ReadAttr(elem, "inertiabox", 1, &fcomp.inertiabox, text);
-  auto maybe_file = ReadAttrFile(elem, "file", vfs, modelfiledir_);
+  auto maybe_file = ReadAttrFile(elem, "file", vfs, MeshDir());
   if (maybe_file.has_value()) {
     fcomp.file = std::move(maybe_file.value().Str());
   } else {
@@ -1489,7 +1497,6 @@ void mjXReader::OneFlexcomp(XMLElement* elem, mjsBody* body, mjsFrame* frame, co
     ReadAttrInt(cont, "condim", &dflex.condim);
     ReadAttrInt(cont, "priority", &dflex.priority);
     ReadAttr(cont, "friction", 3, dflex.friction, text, false, false);
-    ReadAttr(cont, "solmix", 1, &dflex.solmix, text);
     ReadAttr(cont, "solref", mjNREF, dflex.solref, text, false, false);
     ReadAttr(cont, "solimp", mjNIMP, dflex.solimp, text, false, false);
     ReadAttr(cont, "margin", 1, &dflex.margin, text);
@@ -2580,6 +2587,7 @@ void mjXReader::Tendon(XMLElement* section) {
         ReadAttrTxt(sub, "geom", text, true);
         if (!ReadAttrTxt(sub, "sidesite", text1)) { text1.clear(); }
         wrap = mjs_wrapGeom(tendon, text.c_str(), text1.c_str());
+        ReadAttr(sub, "turns", 1, &wrap->turns, text);
       }
 
       else if (type == "pulley") {
@@ -2684,11 +2692,13 @@ void mjXReader::Sensor(XMLElement* section) {
       sensor->intprm[0] = dataspec;
     } else if (type == "distance" || type == "normal" || type == "fromto") {
       bool has_body1 = ReadAttrTxt(elem, "body1", objname);
+      bool has_site1 = ReadAttrTxt(elem, "site1", objname);
       ReadAttrTxt(elem, "geom1", objname);
-      sensor->objtype = has_body1 ? mjOBJ_BODY : mjOBJ_GEOM;
+      sensor->objtype = has_body1 ? mjOBJ_BODY : (has_site1 ? mjOBJ_SITE : mjOBJ_GEOM);
       bool has_body2  = ReadAttrTxt(elem, "body2", refname);
+      bool has_site2  = ReadAttrTxt(elem, "site2", refname);
       ReadAttrTxt(elem, "geom2", refname);
-      sensor->reftype = has_body2 ? mjOBJ_BODY : mjOBJ_GEOM;
+      sensor->reftype = has_body2 ? mjOBJ_BODY : (has_site2 ? mjOBJ_SITE : mjOBJ_GEOM);
       if (type == "distance") {
         sensor->type = mjSENS_GEOMDIST;
       } else if (type == "normal") {

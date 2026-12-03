@@ -218,6 +218,8 @@ class WebViewer(viewer_protocol.Viewer):
         extra_geoms=extra_geoms,
     )
 
+    web_server.validate_max_spectators(config.max_spectators)
+
     # The viewer is reachable from other machines by default. A private viewer
     # binds loopback, so only this machine can connect.
     self._host = '127.0.0.1' if config.private else '::'
@@ -306,6 +308,7 @@ class WebViewer(viewer_protocol.Viewer):
         ui=self._headless_ui,
         mjb_data=mjb_data,
         drop_queue=self._drop_queue,
+        max_spectators=self.config.max_spectators,
     )
     self._web_server.start()
 
@@ -447,7 +450,13 @@ class WebViewer(viewer_protocol.Viewer):
     if self._drop_dir is not None:
       shutil.rmtree(self._drop_dir, ignore_errors=True)
       self._drop_dir = None
-    super().close()
+    try:
+      super().close()
+    finally:
+      # On this (the viewer) thread: ImGui's current context is process-wide,
+      # and the HeadlessUi may be garbage-collected on another thread while a
+      # different viewer draws.
+      self._headless_ui.close()
 
   def get_drop_file(self) -> str:
     """Returns the path of a model file dropped onto the browser page, or ''.

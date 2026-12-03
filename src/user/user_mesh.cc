@@ -756,6 +756,11 @@ void mjCMesh::TryCompile(const mjVFS* vfs) {
   CopyFromSpec();
   mjCCache* cache = reinterpret_cast<mjCCache*>(mj_getCache()->impl_);
 
+  // check maxhullvert
+  if (maxhullvert_ != -1 && maxhullvert_ < 4) {
+    throw mjCError(this, "maxhullvert must be larger than 3");
+  }
+
   Clock::time_point t0 = Clock::now();
 
   // load file
@@ -994,8 +999,8 @@ void mjCMesh::CopyPolygonNormals(mjtNum* arr) {
 
 // set geom size to match mesh
 void mjCMesh::FitGeom(mjCGeom* geom, double center[3]) {
-  // use inertial box
-  if (!model->compiler.fitaabb) {
+  // use inertial box, unless the model of the geom, which may be attached, fits to the aabb
+  if (!geom->compiler->fitaabb) {
     // get inertia box type (shell or volume)
     double* boxsz = GetInertiaBoxPtr();
     switch (geom->type) {
@@ -1497,6 +1502,24 @@ void mjCMesh::Process() {
   // check facenormal size
   if (!facenormal_.empty() && facenormal_.size() != face_.size()) {
     throw mjCError(this, "face data must have the same size as face normal data");
+  }
+
+  // check facetexcoord size and indices
+  if (!facetexcoord_.empty()) {
+    if (texcoord_.empty()) { throw mjCError(this, "facetexcoord specified without texcoord"); }
+    if (facetexcoord_.size() != face_.size()) {
+      throw mjCError(this, "face data must have the same size as face texcoord data");
+    }
+    int nt = ntexcoord();
+    for (int i = 0; i < (int)facetexcoord_.size(); i++) {
+      if (facetexcoord_[i] >= nt || facetexcoord_[i] < 0) {
+        throw mjCError(this,
+                       "in face %d, texcoord index %d does not exist",
+                       nullptr,
+                       i / 3,
+                       facetexcoord_[i]);
+      }
+    }
   }
 
   // no facetexcoord: copy from faces
@@ -2759,7 +2782,8 @@ static void SetProcedural(mjsMesh*                   spec,
                           int                        dim) {
   // 1D meshes only have nodes, uservert is needed by surfaces and volumes used by geoms
   if (dim > 1) {
-    std::vector<float> points_f(points.begin(), points.end());
+    std::vector<float> points_f(points.size());
+    mjuu_copyvec(points_f.data(), points.data(), static_cast<int>(points.size()));
     mjs_setFloat(spec->uservert, points_f.data(), points_f.size());
   }
   mjs_setDouble(spec->usernode, points.data(), points.size());

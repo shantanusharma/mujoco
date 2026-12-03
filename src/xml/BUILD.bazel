@@ -215,7 +215,6 @@ cc_library(
         "//src/engine:engine_io",
         "//src/engine:engine_plugin",
         "//src/engine:engine_support",
-        "//src/engine:engine_util_errmem",
         "//src/engine:engine_util_misc",
         "//src/user:user_model",
         "//src/user:user_util",
@@ -275,7 +274,7 @@ cc_library(
         "MUJOCO_DLL_EXPORTS",
         "_GNU_SOURCE",
     ],
-    visibility = ["//visibility:private"],
+    visibility = ["//:__subpackages__"],
     deps = [
         ":xml_numeric_format",
         "//:libmujoco_hdrs",
